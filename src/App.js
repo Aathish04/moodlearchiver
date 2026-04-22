@@ -16,7 +16,9 @@ export class App extends React.Component {
     this.state = { 
       moodleclient: null, 
       loading: false, 
+      loadingStatus: null,
       awaitinglogin: false,
+      sessionMessage: null,
       darkMode: true, // Default to dark mode
       isInitializing: true
     };
@@ -25,6 +27,7 @@ export class App extends React.Component {
     this.setAwaitLogin = this.setAwaitLogin.bind(this);
     this.toggleTheme = this.toggleTheme.bind(this);
     this.logout = this.logout.bind(this);
+    this.handleSessionExpired = this.handleSessionExpired.bind(this);
   }
 
   async componentDidMount() {
@@ -32,7 +35,15 @@ export class App extends React.Component {
     document.documentElement.setAttribute('data-theme', 'dark');
     
     // Try to restore authentication from localStorage
-    this.setState({ loading: true });
+    this.setState({
+      loading: true,
+      loadingStatus: {
+        stage: "session",
+        title: "Checking session",
+        detail: "Restoring your saved Moodle login",
+        percent: 0
+      }
+    });
     try {
       const client = await AuthService.createMoodleClientFromStorage();
       if (client) {
@@ -43,7 +54,7 @@ export class App extends React.Component {
       console.error('Failed to restore authentication:', error);
       AuthService.clearAuthData();
     } finally {
-      this.setState({ loading: false, isInitializing: false });
+      this.setState({ loading: false, loadingStatus: null, isInitializing: false });
     }
   }
 
@@ -54,11 +65,23 @@ export class App extends React.Component {
   }
 
   setMoodleClient(client) {
-    this.setState({ moodleclient: client });
+    this.setState({ moodleclient: client, sessionMessage: client ? null : this.state.sessionMessage });
   }
   
-  setLoading(isloading) {
-    this.setState({ loading: isloading });
+  setLoading(isloading, loadingStatus = null) {
+    this.setState(prevState => ({
+      loading: isloading,
+      loadingStatus: isloading
+        ? {
+          stage: "work",
+          title: "Working",
+          detail: "Talking to Moodle",
+          percent: null,
+          ...(prevState.loadingStatus || {}),
+          ...(loadingStatus || {})
+        }
+        : null
+    }));
   }
   
   setAwaitLogin(isawaitinglogin) {
@@ -67,7 +90,18 @@ export class App extends React.Component {
 
   logout() {
     AuthService.logout();
-    this.setState({ moodleclient: null });
+    this.setState({ moodleclient: null, sessionMessage: null });
+  }
+
+  handleSessionExpired(message) {
+    AuthService.clearAuthData();
+    this.setState({
+      moodleclient: null,
+      loading: false,
+      loadingStatus: null,
+      awaitinglogin: false,
+      sessionMessage: message || "Your Moodle session expired. Log in again to continue."
+    });
   }
   
   render() {
@@ -120,6 +154,7 @@ export class App extends React.Component {
               setMoodleClient={this.setMoodleClient} 
               setLoading={this.setLoading} 
               setAwaitLogin={this.setAwaitLogin}
+              sessionMessage={this.state.sessionMessage}
             />
           )}
           
@@ -142,6 +177,7 @@ export class App extends React.Component {
                 moodleclient={this.state.moodleclient} 
                 setLoading={this.setLoading} 
                 setAwaitLogin={this.setAwaitLogin}
+                onSessionExpired={this.handleSessionExpired}
               />
             </div>
           )}
@@ -152,7 +188,7 @@ export class App extends React.Component {
           <p className="text-start text-light font-monospace mb-0" id="contribute-msg">Feel free to <a href="https://github.com/Aathish04/moodlearchiver" target="_blank" rel="noopener noreferrer" className="link-onhover-color-change link">Contribute</a>!</p>
         </div>
         
-        {this.state.loading && <LoadingModal downloadProgress={this.state.moodleclient ? this.state.moodleclient.downloadProgress : 0} />}
+        {this.state.loading && <LoadingModal status={this.state.loadingStatus} />}
         {this.state.awaitinglogin && <LoginModal></LoginModal>}
       </div>
     );

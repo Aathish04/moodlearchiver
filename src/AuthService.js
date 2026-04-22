@@ -128,8 +128,6 @@ export class AuthService {
     }
 
     try {
-      // Create a new client and get a fresh token
-      const newClient = new MoodleClient(authData.username, authData.backend);
       // Note: We can't refresh without password, so we'll extend the current token's expiry
       // In a real JWT implementation, you'd have a refresh token endpoint
       

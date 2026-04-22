@@ -9,15 +9,274 @@ import Form from 'react-bootstrap/Form';
 import FloatingLabel from 'react-bootstrap/FloatingLabel';
 import Badge from 'react-bootstrap/Badge';
 import { LoginFailedToast, DownloadFailedToast } from "./Toasts";
-import ProgressBar from 'react-bootstrap/ProgressBar';
+import { DownloadPreviewModal } from "./Modals";
 
 import { AuthService } from './AuthService';
 
+const RECENT_ARCHIVES_KEY = "moodle_recent_archives";
+
+const FILE_FILTER_OPTIONS = [
+    { key: "pdf", label: "PDFs" },
+    { key: "ppt", label: "PPTs" },
+    { key: "video", label: "Videos" },
+    { key: "assignments", label: "Assignments" },
+    { key: "other", label: "Other" }
+];
+
+const DEFAULT_FILE_FILTERS = FILE_FILTER_OPTIONS.reduce((filters, option) => {
+    filters[option.key] = true;
+    return filters;
+}, {});
+
+class DownloadQueueControl {
+    constructor(onChange) {
+        this.paused = false;
+        this.cancelled = false;
+        this.abortController = null;
+        this.waiters = [];
+        this.onChange = onChange;
+    }
+
+    pause() {
+        if (!this.cancelled) {
+            this.paused = true;
+            this.onChange?.();
+        }
+    }
+
+    resume() {
+        this.paused = false;
+        const waiters = this.waiters;
+        this.waiters = [];
+        waiters.forEach(resolve => resolve());
+        this.onChange?.();
+    }
+
+    cancel() {
+        this.cancelled = true;
+        this.abortController?.abort();
+        this.resume();
+        this.onChange?.();
+    }
+
+    isCancelled() {
+        return this.cancelled;
+    }
+
+    throwIfCancelled() {
+        if (this.cancelled) {
+            throw new Error("Download cancelled.");
+        }
+    }
+
+    waitIfPaused() {
+        if (!this.paused || this.cancelled) {
+            return Promise.resolve();
+        }
+
+        return new Promise(resolve => {
+            this.waiters.push(resolve);
+        });
+    }
+
+    setAbortController(controller) {
+        this.abortController = controller;
+    }
+}
+
+function makeFileNameSafe(value) {
+    return String(value || "MoodleArchive")
+        .replace(/[\\/:*?"<>|]+/g, "-")
+        .replace(/\s+/g, "_") || "MoodleArchive";
+}
+
+function readRecentArchives() {
+    try {
+        return JSON.parse(localStorage.getItem(RECENT_ARCHIVES_KEY) || "[]");
+    }
+    catch (error) {
+        console.warn("Ignoring invalid recent archive list:", error);
+        return [];
+    }
+}
+
+function saveRecentArchives(archiveNames) {
+    const recentArchives = [
+        ...archiveNames.map(name => ({ name, timestamp: Date.now() })),
+        ...readRecentArchives()
+    ].slice(0, 5);
+    localStorage.setItem(RECENT_ARCHIVES_KEY, JSON.stringify(recentArchives));
+    return recentArchives;
+}
+
+export function normalizeCourseIds(ids) {
+    if (!Array.isArray(ids)) {
+        return [];
+    }
+
+    return [...new Set(
+        ids
+            .map(id => String(id ?? "").trim())
+            .filter(Boolean)
+    )];
+}
+
+export function readSavedSelectedCourseIds(cookies) {
+    const savedSelection = cookies.get("selectedcoursesids");
+    if (!savedSelection) {
+        return [];
+    }
+
+    try {
+        return normalizeCourseIds(JSON.parse(Buffer.from(savedSelection, "base64").toString('utf-8')));
+    }
+    catch (error) {
+        console.warn("Ignoring invalid saved Moodle course selection:", error);
+        return [];
+    }
+}
+
+export function getValidSelectedCourseIds(selectedCourseIds, courses) {
+    const validCourseIds = new Set(courses.map(course => course.id.toString()));
+    return normalizeCourseIds(selectedCourseIds).filter(id => validCourseIds.has(id));
+}
+
+export function getSelectedCourses(courses, selectedCourseIds) {
+    const selectedCourseIdSet = new Set(getValidSelectedCourseIds(selectedCourseIds, courses));
+    return courses.filter(course => selectedCourseIdSet.has(course.id.toString()));
+}
+
+function saveSelectedCourseIds(cookies, selectedCourseIds) {
+    let oneyearlater = new Date(new Date().setFullYear(new Date().getFullYear() + 1));
+    let encodedString = Buffer.from(JSON.stringify(normalizeCourseIds(selectedCourseIds))).toString('base64');
+    cookies.set('selectedcoursesids', encodedString, { expires: oneyearlater });
+}
+
+function filterCourses(courses, searchTerm) {
+    const normalizedSearchTerm = searchTerm.toLowerCase();
+    return courses.filter(course =>
+        course.displayname.toLowerCase().includes(normalizedSearchTerm) ||
+        course.shortname.toLowerCase().includes(normalizedSearchTerm) ||
+        course.fullname.toLowerCase().includes(normalizedSearchTerm)
+    );
+}
+
+function makeArchivePrefix(selectedCourses) {
+    const timestamp = new Date().toISOString().split('T')[0];
+    const courseNames = selectedCourses.map(course => course.shortname).join('_');
+    return `${makeFileNameSafe(courseNames)}_${timestamp}`;
+}
+
+function makeCourseArchiveFilename(courseShortname) {
+    const timestamp = new Date().toISOString().split('T')[0];
+    return `${makeFileNameSafe(courseShortname)}_${timestamp}.zip`;
+}
+
+function getFileExtension(file) {
+    const filename = file?.filename || "";
+    const extensionIndex = filename.lastIndexOf(".");
+    return extensionIndex >= 0 ? filename.slice(extensionIndex + 1).toLowerCase() : "";
+}
+
+function getFileCategory(file) {
+    if (file?.sourceType === "assignment") {
+        return "assignments";
+    }
+
+    const extension = getFileExtension(file);
+    if (extension === "pdf") {
+        return "pdf";
+    }
+    if (["ppt", "pptx", "pps", "ppsx"].includes(extension)) {
+        return "ppt";
+    }
+    if (["mp4", "mov", "mkv", "avi", "webm", "m4v"].includes(extension)) {
+        return "video";
+    }
+
+    return "other";
+}
+
+function shouldIncludeFile(file, filters) {
+    return Boolean(filters[getFileCategory(file)]);
+}
+
+function filterFilesForDownload(files, filters) {
+    const filteredFiles = {};
+
+    for (let course in files) {
+        filteredFiles[course] = {};
+        for (let section in files[course]) {
+            const sectionFiles = files[course][section].filter(file => shouldIncludeFile(file, filters));
+            if (sectionFiles.length > 0) {
+                filteredFiles[course][section] = sectionFiles;
+            }
+        }
+    }
+
+    return filteredFiles;
+}
+
+function countFilesInArchive(files) {
+    let count = 0;
+    for (let course in files) {
+        for (let section in files[course]) {
+            count += files[course][section].length;
+        }
+    }
+    return count;
+}
+
+function countFilesByCourse(files) {
+    const counts = {};
+    for (let course in files) {
+        counts[course] = 0;
+        for (let section in files[course]) {
+            counts[course] += files[course][section].length;
+        }
+    }
+    return counts;
+}
+
+function buildPreviewTree(files, filters) {
+    const filteredFiles = filterFilesForDownload(files, filters);
+
+    return Object.keys(filteredFiles).map(course => {
+        const sections = Object.keys(filteredFiles[course]).map(section => ({
+            name: section,
+            files: filteredFiles[course][section]
+        }));
+
+        return {
+            course,
+            sections,
+            fileCount: sections.reduce((count, section) => count + section.files.length, 0)
+        };
+    }).filter(course => course.fileCount > 0);
+}
+
+function isSessionExpiredError(error) {
+    const errorText = `${error?.message || ""} ${error?.moodleerrorcode || ""}`.toLowerCase();
+    return errorText.includes("invalid token")
+        || errorText.includes("requirelogin")
+        || errorText.includes("session")
+        || errorText.includes("token expired");
+}
+
 // Memoized CourseCard component for better performance
-const CourseCard = memo(({ course, isSelected, onToggle }) => (
+const CourseCard = memo(({ course, isSelected, onToggle, fileCount }) => (
     <div 
         className={`course-card ${isSelected ? 'selected' : ''}`}
         onClick={() => onToggle(course.id)}
+        onKeyDown={(event) => {
+            if (event.key === "Enter" || event.key === " ") {
+                event.preventDefault();
+                onToggle(course.id);
+            }
+        }}
+        role="button"
+        tabIndex={0}
+        aria-pressed={isSelected}
     >
         <Form.Check 
             className="course-card-checkbox"
@@ -27,6 +286,9 @@ const CourseCard = memo(({ course, isSelected, onToggle }) => (
         />
         <div className="course-card-title">{course.displayname}</div>
         <div className="course-card-subtitle">{course.shortname}</div>
+        {Number.isFinite(fileCount) && (
+            <div className="course-card-count">{fileCount} file{fileCount === 1 ? "" : "s"} ready</div>
+        )}
     </div>
 ));
 
@@ -127,6 +389,9 @@ export class LoginCard extends React.Component { // Custom Card for Login
                 <h4 className="mb-0">Login to Moodle</h4>
             </Card.Header>
             <Card.Body>
+                {this.props.sessionMessage && (
+                    <div className="session-message">{this.props.sessionMessage}</div>
+                )}
                 <Form onSubmit={this.handleSubmit} noValidate validated={this.state.wentthruvalidationbefore}>
 
                     <Form.Group className="mb-3" controlId="moodleusernameform">
@@ -200,10 +465,16 @@ export class CourseSelectCard extends React.Component {
             courses: [],
             filteredCourses: [],
             searchTerm: "",
-            selectedcoursesids: cookies.get("selectedcoursesids") ? JSON.parse(Buffer.from(cookies.get("selectedcoursesids"), "base64").toString('utf-8')) : [],
+            selectedcoursesids: readSavedSelectedCourseIds(cookies),
             downloadfailed: false,
             downloadfailurereason: null,
             downloadProgress: 0,
+            fileCountsByCourse: {},
+            previewFiles: null,
+            showDownloadPreview: false,
+            fileFilters: { ...DEFAULT_FILE_FILTERS },
+            zipMode: "single",
+            recentArchives: readRecentArchives(),
         }
 
         this.handleSubmit = this.handleSubmit.bind(this);
@@ -212,71 +483,184 @@ export class CourseSelectCard extends React.Component {
         this.selectAllFiltered = this.selectAllFiltered.bind(this);
         this.clearSelection = this.clearSelection.bind(this);
         this.updateProgress = this.updateProgress.bind(this);
+        this.closeDownloadPreview = this.closeDownloadPreview.bind(this);
+        this.startPreviewDownload = this.startPreviewDownload.bind(this);
+        this.toggleFileFilter = this.toggleFileFilter.bind(this);
+        this.setZipMode = this.setZipMode.bind(this);
+        this.pauseDownload = this.pauseDownload.bind(this);
+        this.resumeDownload = this.resumeDownload.bind(this);
+        this.cancelDownload = this.cancelDownload.bind(this);
+        this.refreshLoadingControls = this.refreshLoadingControls.bind(this);
+        this.downloadQueueControl = null;
     }
 
     updateProgress(progress) {
-        this.setState({ downloadProgress: progress });
+        const normalizedProgress = typeof progress === "number" ? { percent: progress } : (progress || {});
+        const percent = Number.isFinite(normalizedProgress.percent) ? normalizedProgress.percent : 0;
+        const queueControl = this.downloadQueueControl;
+
+        this.setState({ downloadProgress: percent });
+        this.props.setLoading(true, {
+            stage: normalizedProgress.stage || "download",
+            title: queueControl?.paused ? "Download paused" : (normalizedProgress.title || "Downloading files"),
+            detail: normalizedProgress.detail || "",
+            course: normalizedProgress.course,
+            current: normalizedProgress.current,
+            total: normalizedProgress.total,
+            fileCount: normalizedProgress.fileCount,
+            failedCount: normalizedProgress.failedCount,
+            paused: Boolean(queueControl?.paused),
+            actions: queueControl ? this.getLoadingActions() : null,
+            percent
+        });
+    }
+
+    getLoadingActions() {
+        return {
+            onPause: this.pauseDownload,
+            onResume: this.resumeDownload,
+            onCancel: this.cancelDownload
+        };
+    }
+
+    refreshLoadingControls() {
+        if (!this.downloadQueueControl) {
+            return;
+        }
+
+        this.props.setLoading(true, {
+            stage: this.downloadQueueControl.paused ? "pause" : "download",
+            title: this.downloadQueueControl.paused ? "Download paused" : "Downloading files",
+            detail: this.downloadQueueControl.paused ? "The queue will resume from the next file" : "Queue is running",
+            paused: this.downloadQueueControl.paused,
+            actions: this.getLoadingActions()
+        });
+    }
+
+    pauseDownload() {
+        this.downloadQueueControl?.pause();
+    }
+
+    resumeDownload() {
+        this.downloadQueueControl?.resume();
+    }
+
+    cancelDownload() {
+        this.downloadQueueControl?.cancel();
     }
 
     async componentDidMount() {
-        this.props.setLoading(true)
-        await this.props.moodleclient.getUserID();
-        const courses = await this.props.moodleclient.getUserCourses();
-        this.setState({ courses, filteredCourses: courses })
-        this.props.setLoading(false)
+        const { cookies } = this.props;
+
+        this.props.setLoading(true, {
+            stage: "courses",
+            title: "Loading courses",
+            detail: "Reading your Moodle course list",
+            percent: 0
+        })
+        try {
+            await this.props.moodleclient.getUserID();
+            const courses = await this.props.moodleclient.getUserCourses();
+            const selectedcoursesids = getValidSelectedCourseIds(this.state.selectedcoursesids, courses);
+
+            if (selectedcoursesids.length !== this.state.selectedcoursesids.length) {
+                saveSelectedCourseIds(cookies, selectedcoursesids);
+            }
+
+            this.setState({ courses, filteredCourses: filterCourses(courses, this.state.searchTerm), selectedcoursesids })
+        }
+        catch (e) {
+            console.log(e);
+            if (isSessionExpiredError(e)) {
+                this.props.onSessionExpired?.("Your Moodle session expired. Log in again and your course selection will stay ready.");
+                return;
+            }
+            this.setState({ borderstyle: "danger", downloadfailurereason: e.message, downloadfailed: true });
+        }
+        finally {
+            this.props.setLoading(false)
+        }
     }
 
     handleSearchChange(event) {
         const searchTerm = event.target.value.toLowerCase();
-        const filteredCourses = this.state.courses.filter(course => 
-            course.displayname.toLowerCase().includes(searchTerm) ||
-            course.shortname.toLowerCase().includes(searchTerm) ||
-            course.fullname.toLowerCase().includes(searchTerm)
-        );
+        const filteredCourses = filterCourses(this.state.courses, searchTerm);
         this.setState({ searchTerm, filteredCourses });
     }
 
     toggleCourseSelection(courseId) {
-        const { selectedcoursesids } = this.state;
         const courseIdStr = courseId.toString();
-        const newSelection = selectedcoursesids.includes(courseIdStr)
-            ? selectedcoursesids.filter(id => id !== courseIdStr)
-            : [...selectedcoursesids, courseIdStr];
-        this.setState({ selectedcoursesids: newSelection });
+        this.setState(prevState => {
+            const selectedcoursesids = normalizeCourseIds(prevState.selectedcoursesids);
+            const newSelection = selectedcoursesids.includes(courseIdStr)
+                ? selectedcoursesids.filter(id => id !== courseIdStr)
+                : [...selectedcoursesids, courseIdStr];
+            return { selectedcoursesids: newSelection };
+        }, () => {
+            saveSelectedCourseIds(this.props.cookies, this.state.selectedcoursesids);
+        });
     }
 
     selectAllFiltered() {
         const filteredIds = this.state.filteredCourses.map(course => course.id.toString());
-        const newSelection = [...new Set([...this.state.selectedcoursesids, ...filteredIds])];
-        this.setState({ selectedcoursesids: newSelection });
+        const newSelection = normalizeCourseIds([...this.state.selectedcoursesids, ...filteredIds]);
+        this.setState({ selectedcoursesids: newSelection }, () => {
+            saveSelectedCourseIds(this.props.cookies, this.state.selectedcoursesids);
+        });
     }
 
     clearSelection() {
-        this.setState({ selectedcoursesids: [] });
+        this.setState({ selectedcoursesids: [] }, () => {
+            saveSelectedCourseIds(this.props.cookies, []);
+        });
     }
 
     async handleSubmit(event) {
         event.preventDefault();
         const { cookies } = this.props;
+        const selectedCourses = getSelectedCourses(this.state.courses, this.state.selectedcoursesids);
+        const selectedCourseIds = selectedCourses.map(course => course.id.toString());
         
         this.setState({ downloadfailed: false, downloadfailurereason: null, borderstyle: "light", downloadProgress: 0 })
-        this.props.setLoading(true)
+        if (selectedCourses.length === 0) {
+            this.setState({
+                borderstyle: "danger",
+                downloadfailurereason: "Select at least one valid Moodle course before downloading.",
+                downloadfailed: true,
+                selectedcoursesids: []
+            });
+            saveSelectedCourseIds(cookies, []);
+            return;
+        }
+
+        this.setState({ selectedcoursesids: selectedCourseIds });
+        this.props.setLoading(true, {
+            stage: "catalog",
+            title: "Building preview",
+            detail: "Scanning selected courses before downloading",
+            current: 0,
+            total: selectedCourses.length,
+            percent: 0
+        })
         try {
-            const selectedCourses = this.state.courses.filter(course => this.state.selectedcoursesids.includes(course["id"].toString()));
-            await this.props.moodleclient.getFilesForDownload(selectedCourses);
-            let oneyearlater = new Date(new Date().setFullYear(new Date().getFullYear() + 1));
-            let encodedString = Buffer.from(JSON.stringify(this.state.selectedcoursesids)).toString('base64');
-            cookies.set('selectedcoursesids', encodedString, { expires: oneyearlater });
-            
-            // Create filename with course names/IDs
-            const courseNames = selectedCourses.map(course => course.shortname).join('_');
-            const timestamp = new Date().toISOString().split('T')[0]; // YYYY-MM-DD format
-            const filename = `${courseNames}_${timestamp}.zip`;
-            
-            await this.props.moodleclient.downloadFilesIntoZIP(this.updateProgress, filename);
+            await this.props.moodleclient.getFilesForDownload(selectedCourses, this.updateProgress);
+            saveSelectedCourseIds(cookies, selectedCourseIds);
+            const previewFiles = this.props.moodleclient.files;
+            const fileCountsByCourse = countFilesByCourse(previewFiles);
+
+            this.setState({
+                previewFiles,
+                fileCountsByCourse,
+                showDownloadPreview: true,
+                downloadProgress: 0
+            });
         }
         catch (e) {
             console.log(e);
+            if (isSessionExpiredError(e)) {
+                this.props.onSessionExpired?.("Your Moodle session expired while scanning courses. Log in again to continue.");
+                return;
+            }
             this.setState({ borderstyle: "danger", downloadfailurereason: e.message, downloadfailed: true });
         }
         finally {
@@ -285,11 +669,119 @@ export class CourseSelectCard extends React.Component {
         }
     }
 
+    closeDownloadPreview() {
+        this.setState({ showDownloadPreview: false });
+    }
+
+    toggleFileFilter(filterKey) {
+        this.setState(prevState => ({
+            fileFilters: {
+                ...prevState.fileFilters,
+                [filterKey]: !prevState.fileFilters[filterKey]
+            }
+        }));
+    }
+
+    setZipMode(zipMode) {
+        this.setState({ zipMode });
+    }
+
+    async startPreviewDownload() {
+        const selectedCourses = getSelectedCourses(this.state.courses, this.state.selectedcoursesids);
+        const filteredFiles = filterFilesForDownload(this.state.previewFiles || {}, this.state.fileFilters);
+        const filteredFileCount = countFilesInArchive(filteredFiles);
+        const archivePrefix = makeArchivePrefix(selectedCourses);
+
+        if (filteredFileCount === 0) {
+            this.setState({
+                borderstyle: "danger",
+                downloadfailurereason: "No files match the selected filters.",
+                downloadfailed: true
+            });
+            return;
+        }
+
+        this.downloadQueueControl = new DownloadQueueControl(this.refreshLoadingControls);
+        this.setState({
+            showDownloadPreview: false,
+            downloadfailed: false,
+            downloadfailurereason: null,
+            downloadProgress: 0
+        });
+        this.props.setLoading(true, {
+            stage: "download",
+            title: "Starting download queue",
+            detail: `${filteredFileCount} file${filteredFileCount === 1 ? "" : "s"} queued`,
+            current: 0,
+            total: filteredFileCount,
+            fileCount: filteredFileCount,
+            paused: false,
+            actions: this.getLoadingActions(),
+            percent: 0
+        });
+
+        try {
+            const result = await this.props.moodleclient.downloadFilesIntoZIP(this.updateProgress, {
+                filename: `${archivePrefix}.zip`,
+                filenameByCourse: course => makeCourseArchiveFilename(course),
+                archivePrefix,
+                splitByCourse: this.state.zipMode === "separate",
+                files: filteredFiles,
+                retryLimit: 2,
+                queueControl: this.downloadQueueControl
+            });
+
+            const recentArchives = saveRecentArchives(result.savedArchives);
+            this.setState({ recentArchives });
+
+            if (result.failedFiles.length > 0) {
+                const failedNames = result.failedFiles.slice(0, 5).map(file => file.filename).join(", ");
+                this.setState({
+                    borderstyle: "danger",
+                    downloadfailurereason: `${result.failedFiles.length} file${result.failedFiles.length === 1 ? "" : "s"} failed after retries: ${failedNames}`,
+                    downloadfailed: true
+                });
+            }
+        }
+        catch (e) {
+            console.log(e);
+            if (isSessionExpiredError(e)) {
+                this.props.onSessionExpired?.("Your Moodle session expired during download. Log in again to continue.");
+                return;
+            }
+            this.setState({ borderstyle: "danger", downloadfailurereason: e.message, downloadfailed: true });
+        }
+        finally {
+            this.downloadQueueControl = null;
+            this.props.setLoading(false);
+            this.setState({ downloadProgress: 0 });
+        }
+    }
+
     render() {
-        const { filteredCourses, selectedcoursesids, searchTerm, downloadProgress } = this.state;
-        const selectedCount = selectedcoursesids.length;
+        const {
+            courses,
+            filteredCourses,
+            selectedcoursesids,
+            searchTerm,
+            downloadProgress,
+            fileCountsByCourse,
+            previewFiles,
+            fileFilters,
+            showDownloadPreview,
+            zipMode,
+            recentArchives
+        } = this.state;
+        const validSelectedCourseIds = getValidSelectedCourseIds(selectedcoursesids, courses);
+        const selectedCourseIdSet = new Set(validSelectedCourseIds);
+        const selectedCount = validSelectedCourseIds.length;
+        const scannedFileCount = Object.values(fileCountsByCourse).reduce((count, courseCount) => count + courseCount, 0);
+        const previewTree = previewFiles ? buildPreviewTree(previewFiles, fileFilters) : [];
+        const totalFileCount = previewFiles ? countFilesInArchive(previewFiles) : 0;
+        const filteredFileCount = previewFiles ? countFilesInArchive(filterFilesForDownload(previewFiles, fileFilters)) : 0;
         
-        return <Card className='course-select-card' border={this.state.borderstyle}>
+        return <>
+        <Card className='course-select-card' border={this.state.borderstyle}>
             <Card.Body>
                 <div className="search-container mb-4">
                     <Form.Control
@@ -299,6 +791,27 @@ export class CourseSelectCard extends React.Component {
                         value={searchTerm}
                         onChange={this.handleSearchChange}
                     />
+                </div>
+
+                <div className="archive-dashboard">
+                    <div>
+                        <span>Courses</span>
+                        <strong>{courses.length}</strong>
+                    </div>
+                    <div>
+                        <span>Selected</span>
+                        <strong>{selectedCount}</strong>
+                    </div>
+                    <div>
+                        <span>Scanned Files</span>
+                        <strong>{scannedFileCount}</strong>
+                    </div>
+                    {recentArchives.length > 0 && (
+                        <div className="recent-archives">
+                            <span>Recent</span>
+                            <strong>{recentArchives[0].name}</strong>
+                        </div>
+                    )}
                 </div>
                 
                 <div className="selection-controls">
@@ -322,7 +835,8 @@ export class CourseSelectCard extends React.Component {
                         <CourseCard
                             key={course.id}
                             course={course}
-                            isSelected={selectedcoursesids.includes(course.id.toString())}
+                            isSelected={selectedCourseIdSet.has(course.id.toString())}
+                            fileCount={fileCountsByCourse[course.shortname]}
                             onToggle={this.toggleCourseSelection}
                         />
                     ))}
@@ -340,24 +854,35 @@ export class CourseSelectCard extends React.Component {
                         <Button 
                             className="download-button" 
                             type='submit' 
-                            disabled={selectedcoursesids.length <= 0}
+                            disabled={selectedCount <= 0}
                         >
                             Download {selectedCount} Course{selectedCount !== 1 ? 's' : ''}
                         </Button>
                     </Form>
                     
                     {downloadProgress > 0 && (
-                        <div className="mt-3">
-                            <ProgressBar 
-                                now={downloadProgress} 
-                                label={`${Math.round(downloadProgress)}%`}
-                                style={{height: '8px'}}
-                            />
+                        <div className="download-inline-progress" aria-label={`Download ${Math.round(downloadProgress)}% complete`}>
+                            <span style={{ width: `${Math.round(downloadProgress)}%` }} />
                         </div>
                     )}
                 </div>
             </Card.Body>
             <DownloadFailedToast showToast={this.state.downloadfailed} failureReason={this.state.downloadfailurereason}></DownloadFailedToast>
         </Card>
+        <DownloadPreviewModal
+            show={showDownloadPreview}
+            previewTree={previewTree}
+            filters={fileFilters}
+            filterOptions={FILE_FILTER_OPTIONS}
+            zipMode={zipMode}
+            onFilterToggle={this.toggleFileFilter}
+            onZipModeChange={this.setZipMode}
+            onStart={this.startPreviewDownload}
+            onClose={this.closeDownloadPreview}
+            selectedCourseCount={selectedCount}
+            totalFileCount={totalFileCount}
+            filteredFileCount={filteredFileCount}
+        />
+        </>
     }
 }
